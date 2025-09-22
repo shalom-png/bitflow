@@ -177,3 +177,142 @@
     (ok withdrawable-balance)
   )
 )
+
+;; Allows sender to reclaim unused funds after stream ends
+;; @param stream-id: ID of the stream to refund from
+;; @returns: Refunded amount on success
+(define-public (reclaim-excess
+    (stream-id uint)
+  )
+  (let (
+    (stream (unwrap! (map-get? streams stream-id) ERR_INVALID_STREAM_ID))
+    (refundable-balance (get-available-balance stream-id (get sender stream)))
+  )
+    (asserts! (is-eq contract-caller (get sender stream)) ERR_UNAUTHORIZED)
+    (asserts! (>= stacks-block-height (get stop-block (get timeframe stream))) ERR_STREAM_STILL_ACTIVE)
+    (asserts! (> refundable-balance u0) ERR_INSUFFICIENT_BALANCE)
+    
+    ;; Update stream balance
+    (map-set streams stream-id 
+      (merge stream {balance: (- (get balance stream) refundable-balance)})
+    )
+    
+    ;; Transfer excess STX back to sender
+    (try! (as-contract (stx-transfer? refundable-balance tx-sender (get sender stream))))
+    (ok refundable-balance)
+  )
+)
+
+;; CRYPTOGRAPHIC SIGNATURE FUNCTIONS
+
+;; Generates a hash for stream update authorization
+;; @param stream-id: ID of the stream to update
+;; @param new-payment-per-block: New payment rate per block
+;; @param new-timeframe: New timeframe tuple
+;; @returns: SHA256 hash for signature verification
+(define-read-only (generate-update-hash
+    (stream-id uint)
+    (new-payment-per-block uint)
+    (new-timeframe (tuple (start-block uint) (stop-block uint)))
+  )
+  (let (
+    (stream (unwrap! (map-get? streams stream-id) (sha256 0)))
+    (stream-bytes (unwrap-panic (to-consensus-buff? stream)))
+    (rate-bytes (unwrap-panic (to-consensus-buff? new-payment-per-block)))
+    (timeframe-bytes (unwrap-panic (to-consensus-buff? new-timeframe)))
+    (combined-data (concat (concat stream-bytes rate-bytes) timeframe-bytes))
+  )
+    (sha256 combined-data)
+  )
+)
+
+;; Verifies cryptographic signature for authorization
+;; @param message-hash: Hash of the message to verify
+;; @param signature: 65-byte signature to validate
+;; @param expected-signer: Principal expected to have signed
+;; @returns: True if signature is valid
+(define-read-only (verify-authorization 
+    (message-hash (buff 32)) 
+    (signature (buff 65)) 
+    (expected-signer principal)
+  )
+  (is-eq 
+    (principal-of? (unwrap! (secp256k1-recover? message-hash signature) false)) 
+    (ok expected-signer)
+  )
+)
+
+;; STREAM MANAGEMENT FUNCTIONS
+
+;; Updates stream parameters with cryptographic authorization from both parties
+;; @param stream-id: ID of the stream to modify
+;; @param payment-per-block: New payment rate per block
+;; @param timeframe: New start/stop blocks
+;; @param co-signer: The other party in the stream
+;; @param signature: Cryptographic signature from co-signer
+;; @returns: Success boolean
+(define-public (modify-stream-terms
+    (stream-id uint)
+    (payment-per-block uint)
+    (timeframe (tuple (start-block uint) (stop-block uint)))
+    (co-signer principal)
+    (signature (buff 65))
+  )
+  (let (
+    (stream (unwrap! (map-get? streams stream-id) ERR_INVALID_STREAM_ID))
+    (update-hash (generate-update-hash stream-id payment-per-block timeframe))
+  )
+    ;; Validate signature
+    (asserts! (verify-authorization update-hash signature co-signer) ERR_INVALID_SIGNATURE)
+    
+    ;; Validate authorization (caller must be sender or recipient, co-signer must be the other party)
+    (asserts!
+      (or
+        (and (is-eq (get sender stream) contract-caller) (is-eq (get recipient stream) co-signer))
+        (and (is-eq (get sender stream) co-signer) (is-eq (get recipient stream) contract-caller))
+      )
+      ERR_UNAUTHORIZED
+    )
+    
+    ;; Validate new parameters
+    (asserts! (> payment-per-block u0) ERR_INVALID_PAYMENT_RATE)
+    (asserts! (> (get stop-block timeframe) (get start-block timeframe)) ERR_INVALID_TIMEFRAME)
+    
+    ;; Update stream parameters
+    (map-set streams stream-id (merge stream {
+        payment-per-block: payment-per-block,
+        timeframe: timeframe
+    }))
+    (ok true)
+  )
+)
+
+;; READ-ONLY QUERY FUNCTIONS
+
+;; Retrieves complete stream information
+;; @param stream-id: ID of the stream to query
+;; @returns: Stream data tuple or none
+(define-read-only (get-stream-info (stream-id uint))
+  (map-get? streams stream-id)
+)
+
+;; Gets the current highest stream ID
+;; @returns: Latest stream ID number
+(define-read-only (get-latest-stream-id)
+  (var-get latest-stream-id)
+)
+
+;; Checks if a stream is currently active
+;; @param stream-id: ID of the stream to check
+;; @returns: True if stream is active
+(define-read-only (is-stream-active (stream-id uint))
+  (let (
+    (stream (unwrap! (map-get? streams stream-id) false))
+    (timeframe (get timeframe stream))
+  )
+    (and 
+      (>= stacks-block-height (get start-block timeframe))
+      (< stacks-block-height (get stop-block timeframe))
+    )
+  )
+)
